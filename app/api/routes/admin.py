@@ -5,6 +5,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -21,7 +22,7 @@ from app.models.line import Line
 from app.models.page import Page
 from app.models.transcription import Transcription, TranscriptionKind
 from app.models.user import User
-from app.services import import_runner
+from app.services import alignment, import_runner
 from app.storage import resolve_image_url
 
 router = APIRouter()
@@ -736,6 +737,31 @@ def admin_page_lines(
             for line in lines
         ],
     }
+
+
+@router.post("/page_lines/suggest_alignment")
+def suggest_page_alignment(
+    _: Annotated[User, Depends(require_curator)],
+    db: Annotated[Session, Depends(get_db)],
+    page_id: uuid.UUID,
+) -> dict:
+    if not settings.orli_align_api_url.strip() or not settings.orli_api_key.get_secret_value().strip():
+        raise HTTPException(status_code=503, detail="alignment suggestions are not configured")
+
+    page = db.get(Page, page_id)
+    if page is None:
+        raise HTTPException(status_code=404, detail="page not found")
+
+    try:
+        suggestion = alignment.suggest_alignment(page.image_path, page.width_px, page.height_px)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="alignment request timed out") from exc
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="could not get an alignment suggestion") from exc
+
+    if not suggestion["lines"]:
+        raise HTTPException(status_code=422, detail="no lines were detected")
+    return suggestion
 
 
 # ── Curation save (update page lines, rotation, approval) ────────────────────

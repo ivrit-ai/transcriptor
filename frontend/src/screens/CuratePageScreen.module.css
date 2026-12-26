@@ -101,6 +101,13 @@
   margin-left: 4px;
 }
 
+.alignmentHint {
+  color: var(--tl-muted);
+  font-size: 11.5px;
+  font-family: var(--font-ui);
+  line-height: 1.4;
+}
+
 .saveBtn {
   background: var(--tl-accent);
   color: #fff;

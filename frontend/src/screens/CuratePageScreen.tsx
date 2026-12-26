@@ -1,8 +1,8 @@
-import { useState, useEffect, useCallback, useMemo, ChangeEvent } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, ChangeEvent } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { queryKeys, queryClient } from "../queries";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import type { AdminPageLinesDTO } from "../types";
 import { rotateBbox, rotatePolygon } from "../utils/bbox";
 import { AnnotationEditor } from "../components/AnnotationEditor";
@@ -25,10 +25,24 @@ function applyRotationToLines(
 
 const PAGE_SIZE = 20;
 
+function alignmentErrorMessage(error: Error): string {
+  if (error instanceof ApiError) {
+    if (error.status === 503) return "Alignment suggestions are not configured.";
+    if (error.status === 504) return "The alignment request timed out. Try again.";
+    if (error.status === 422) return "Align did not detect any lines on this page.";
+  }
+  return "Could not get an alignment suggestion. Try again.";
+}
+
 // ── Component ───────────────────────────────────────────────────────────────
 
 export function CuratePageScreen() {
   const { pageId } = useParams<{ pageId: string }>();
+  if (!pageId) return <div className={css.page}>Invalid page ID</div>;
+  return <CuratePage key={pageId} pageId={pageId} />;
+}
+
+function CuratePage({ pageId }: { pageId: string }) {
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -49,6 +63,13 @@ export function CuratePageScreen() {
   const [hoveredLineIndex, setHoveredLineIndex] = useState<number | null>(null);
   const [annotationDirty, setAnnotationDirty] = useState(false);
   const [rotateImageOnly, setRotateImageOnly] = useState(false);
+  const [alignmentDraft, setAlignmentDraft] = useState(false);
+  const suggestAlignButton = useRef<HTMLButtonElement>(null);
+  const acceptAndNextButton = useRef<HTMLButtonElement>(null);
+  const alignment = useMutation({
+    mutationFn: () => api.suggestAlignment(pageId),
+  });
+  const preview = !annotationDirty && !saving ? alignment.data : undefined;
 
   const {
     data: serverData,
@@ -62,13 +83,13 @@ export function CuratePageScreen() {
   });
 
   useEffect(() => {
-    if (serverData) {
+    if (serverData && !alignmentDraft) {
       setCurrentRotation(serverData.image_rotation);
       setApproved(serverData.approved);
       setRejected(serverData.rejected);
       setLocalLines(serverData.lines);
     }
-  }, [serverData]);
+  }, [serverData, alignmentDraft]);
 
   const actualLines = localLines ?? serverData?.lines ?? [];
   const page = serverData;
@@ -85,9 +106,11 @@ export function CuratePageScreen() {
   // ── Build annotations for AnnotationEditor ─────────────────────────────
 
   const annotations: Annotation[] = useMemo(
-    () =>
-      actualLines.map((line) => ({ bbox: line.bbox, polygon: line.polygon })),
-    [actualLines],
+    () => (preview?.lines ?? actualLines).map((line) => ({
+      bbox: line.bbox,
+      polygon: line.polygon,
+    })),
+    [actualLines, preview],
   );
 
   // ── Sorted lines for panel ────────────────────────────────────────────────
@@ -138,12 +161,17 @@ export function CuratePageScreen() {
 
   const doSave = useCallback(
     async (
-      opts: { approved: boolean; rejected: boolean; rotation: number },
+      opts: {
+        approved: boolean;
+        rejected: boolean;
+        rotation: number;
+        onSaved?: () => void | Promise<void>;
+      },
       explicitLines?: AdminPageLinesDTO["lines"],
     ) => {
-      if (!page || !pageId) return;
+      if (!page) return;
       // Guard - UI should not allow this
-      if (approved && rejected) {
+      if (opts.approved && opts.rejected) {
         setError("Cannot approve and reject at the same time");
         return;
       }
@@ -159,7 +187,10 @@ export function CuratePageScreen() {
           explicitLines ?? (localLines !== null ? actualLines : null);
         const linesChanged = linesForSave !== null;
 
-        if (!rotationChanged && !approvedChanged && !linesChanged) return;
+        if (!rotationChanged && !approvedChanged && !rejectedChanged && !linesChanged) {
+          await opts.onSaved?.();
+          return;
+        }
 
         const body: Parameters<typeof api.updatePageLines>[1] = {};
 
@@ -205,6 +236,7 @@ export function CuratePageScreen() {
           setRejected(result.rejected);
           setCurrentRotation(result.image_rotation);
           setLocalLines(nextLines);
+          setAlignmentDraft(false);
 
           // Update pageLines cache
           queryClient.setQueryData(
@@ -224,6 +256,7 @@ export function CuratePageScreen() {
           // Invalidate all pages-list queries (every page/filter combo) so
           // CurateListScreen gets fresh data on return.
           queryClient.invalidateQueries({ queryKey: ["pages"] });
+          await opts.onSaved?.();
         }
       } catch (e) {
         console.error(e);
@@ -236,9 +269,9 @@ export function CuratePageScreen() {
   );
 
   const handleSave = useCallback(() => {
-    if (annotationDirty) return;
+    if (annotationDirty || preview || saving) return;
     doSave({ approved, rejected, rotation: currentRotation });
-  }, [doSave, approved, rejected, currentRotation, annotationDirty]);
+  }, [doSave, approved, rejected, currentRotation, annotationDirty, preview, saving]);
 
   const handleSaveAnnotations = useCallback(
     (saved: Annotation[]) => {
@@ -288,16 +321,18 @@ export function CuratePageScreen() {
         line_index: i,
       }));
       setLocalLines(reindexed);
-      doSave({ approved, rejected, rotation: currentRotation }, reindexed);
+      if (!alignmentDraft) {
+        doSave({ approved, rejected, rotation: currentRotation }, reindexed);
+      }
     },
-    [actualLines, doSave, approved, rejected, currentRotation],
+    [actualLines, doSave, approved, rejected, currentRotation, alignmentDraft],
   );
 
   // ── Rotation ──────────────────────────────────────────────────────────────
 
   const rotateBy = useCallback(
     (deltaRotation: number) => {
-      if (!page) return;
+      if (!page || preview) return;
       if (!rotateImageOnly) {
         const coordW = currentRotation % 180 === 0 ? imgW : imgH;
         const coordH = currentRotation % 180 === 0 ? imgH : imgW;
@@ -309,7 +344,7 @@ export function CuratePageScreen() {
       }
       setCurrentRotation((r) => (((r + deltaRotation) % 360) + 360) % 360);
     },
-    [page, currentRotation, imgW, imgH, rotateImageOnly],
+    [page, currentRotation, imgW, imgH, rotateImageOnly, preview],
   );
 
   const rotateLeft = useCallback(() => {
@@ -363,14 +398,39 @@ export function CuratePageScreen() {
 
   const goNext = useCallback(() => {
     if (!page) return;
-    goToRank(page.rank + 1);
+    return goToRank(page.rank + 1);
   }, [page, goToRank]);
 
+  const acceptAlignment = async (action?: "save" | "save-and-approve" | "save-and-approve-and-next") => {
+    if (!preview) return;
+    const idPrefix = `align-${crypto.randomUUID()}`;
+    const lines = preview.lines.map((line, lineIndex) => ({
+      ...line,
+      id: `${idPrefix}-${lineIndex}`,
+      external_id: `${idPrefix}-${lineIndex}`,
+      line_index: lineIndex,
+      transcription_count: 0,
+    }));
+    setCurrentRotation(preview.rotation);
+    setLocalLines(lines);
+    setHoveredLineIndex(null);
+    setAlignmentDraft(true);
+    alignment.reset();
+    if (!action) return;
+
+    const approvePage = action !== "save";
+    await doSave({
+      rotation: preview.rotation,
+      approved: approvePage || approved,
+      rejected: !approvePage && rejected,
+      onSaved: action === "save-and-approve-and-next" ? goNext : undefined,
+    }, lines);
+  };
+
   const approveSaveNext = useCallback(async () => {
-    if (annotationDirty) return;
-    await doSave({ approved: true, rejected: false, rotation: currentRotation });
-    goNext();
-  }, [doSave, currentRotation, goNext, annotationDirty]);
+    if (annotationDirty || preview || saving) return;
+    await doSave({ approved: true, rejected: false, rotation: currentRotation, onSaved: goNext });
+  }, [doSave, currentRotation, goNext, annotationDirty, preview, saving]);
 
   const markApproved = useCallback((e: ChangeEvent<HTMLInputElement>) => {
     setApproved(e.target.checked);
@@ -396,6 +456,13 @@ export function CuratePageScreen() {
         return;
 
       switch (e.key) {
+        case "a":
+        case "A":
+          if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+          if (e.target instanceof HTMLElement && e.target.isContentEditable) return;
+          e.preventDefault();
+          (acceptAndNextButton.current ?? suggestAlignButton.current)?.click();
+          break;
         case "7":
           e.preventDefault();
           rotateLeft();
@@ -466,10 +533,6 @@ export function CuratePageScreen() {
 
   // ── Render ────────────────────────────────────────────────────────────────
 
-  if (!pageId) {
-    return <div className={css.page}>Invalid page ID</div>;
-  }
-
   const hasChanges =
     currentRotation !== (page?.image_rotation ?? 0) ||
     approved !== (page?.approved ?? false) ||
@@ -532,7 +595,7 @@ export function CuratePageScreen() {
                   type="button"
                   className={css.actionBtn}
                   onClick={rotateLeft}
-                  disabled={rotateImageOnly}
+                  disabled={rotateImageOnly || !!preview}
                   title={rotateImageOnly ? "Disabled in image-only mode — use 180°" : "Rotate 90° left  [7]"}
                 >
                   ↺ 90° <span className={css.keyHint}>7</span>
@@ -541,7 +604,7 @@ export function CuratePageScreen() {
                   type="button"
                   className={css.actionBtn}
                   onClick={rotateRight}
-                  disabled={rotateImageOnly}
+                  disabled={rotateImageOnly || !!preview}
                   title={rotateImageOnly ? "Disabled in image-only mode — use 180°" : "Rotate 90° right  [9]"}
                 >
                   ↻ 90° <span className={css.keyHint}>9</span>
@@ -550,6 +613,7 @@ export function CuratePageScreen() {
                   type="button"
                   className={css.actionBtn}
                   onClick={rotate180}
+                  disabled={!!preview}
                   title="Rotate 180°  [2]"
                 >
                   ↻ 180° <span className={css.keyHint}>2</span>
@@ -563,6 +627,78 @@ export function CuratePageScreen() {
                 />
                 Rotate image only
               </label>
+            </div>
+
+            <div className={css.actionsSection}>
+              <button
+                type="button"
+                className={css.actionBtn}
+                ref={suggestAlignButton}
+                aria-keyshortcuts="A"
+                onClick={() => alignment.mutate()}
+                disabled={!page || alignment.isPending || !!alignment.data || annotationDirty || saving}
+              >
+                {alignment.isPending ? "Getting alignment…" : "Suggest Align"}{" "}
+                <span className={css.keyHint} aria-hidden="true">A</span>
+              </button>
+              {alignment.isPending && (
+                <div role="status" className={css.alignmentHint}>
+                  First time after a while without using this button takes about 30-50 seconds to
+                  complete. patience. Followup clicks will be much faster (2-5 seconds).
+                </div>
+              )}
+              {alignment.isError && (
+                <div role="alert" className={css.status}>
+                  {alignmentErrorMessage(alignment.error)}
+                </div>
+              )}
+              {alignment.data && !preview && annotationDirty && (
+                <div className={css.status}>
+                  Finish or cancel your current annotation edits to view the suggestion.
+                </div>
+              )}
+              {preview && (
+                <>
+                  <div className={css.status}>
+                    Preview: {preview.rotation}° clockwise, {preview.lines.length} lines.
+                  </div>
+                  <div className={css.btnRow}>
+                    <button type="button" className={css.actionBtn} onClick={() => acceptAlignment()}>
+                      Accept & Edit
+                    </button>
+                    <button type="button" className={css.actionBtn} onClick={() => acceptAlignment("save")}>
+                      Accept & Save
+                    </button>
+                    <button type="button" className={css.actionBtn} onClick={() => acceptAlignment("save-and-approve")}>
+                      Accept, Save & Approve
+                    </button>
+                    <button type="button" className={css.actionBtn} onClick={() => alignment.reset()}>
+                      Dismiss
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className={`${css.actionBtn} ${css.saveBtn}`}
+                    ref={acceptAndNextButton}
+                    aria-keyshortcuts="A"
+                    onClick={() => acceptAlignment("save-and-approve-and-next")}
+                    autoFocus
+                  >
+                    Accept, Save, Approve & Next{" "}
+                    <span className={css.keyHint} aria-hidden="true">A</span>
+                  </button>
+                </>
+              )}
+              {(preview || alignmentDraft) && page?.lines.some((line) => line.transcription_count > 0) && (
+                <div className={css.annotationDirtyWarning}>
+                  Saving the replacement lines will remove the previous lines’ transcriptions.
+                </div>
+              )}
+              {alignmentDraft && !preview && (
+                <div className={css.status}>
+                  Suggestion applied to draft. You can edit the lines before saving the page.
+                </div>
+              )}
             </div>
 
             <div className={css.actionsSection}>
@@ -589,7 +725,7 @@ export function CuratePageScreen() {
                 type="button"
                 className={`${css.actionBtn} ${css.saveBtn}`}
                 onClick={handleSave}
-                disabled={!hasChanges || saving || annotationDirty}
+                disabled={!hasChanges || saving || annotationDirty || !!preview}
               >
                 {saving ? "Saving…" : "Save"}{" "}
                 <span className={css.keyHint}>S</span>
@@ -608,7 +744,7 @@ export function CuratePageScreen() {
                 type="button"
                 className={css.actionBtn}
                 onClick={approveSaveNext}
-                disabled={annotationDirty}
+                disabled={annotationDirty || saving || !!preview}
                 title="Approve, Save & Next  [Shift+Enter]"
               >
                 Approve, Save & Next <span className={css.keyHint}>⇧⏎</span>
@@ -656,7 +792,7 @@ export function CuratePageScreen() {
         <div className={css.linesPanel}>
           <div className={css.linesPanelHeader}>Lines</div>
           <div className={css.linesPanelList}>
-            {sortedLines.map((line) => {
+            {preview ? <div className={css.linesPanelRow}>Showing suggested lines</div> : sortedLines.map((line) => {
               const origIndex = actualLines.indexOf(line);
               return (
                 <div
@@ -686,16 +822,18 @@ export function CuratePageScreen() {
 
           {page && (
             <AnnotationEditor
+              key={preview ? "alignment-preview" : "curation"}
               imageUrl={page.image_url}
               imageWidth={imgW}
               imageHeight={imgH}
-              imageRotation={currentRotation}
+              imageRotation={preview?.rotation ?? currentRotation}
               annotations={annotations}
-              highlightedIndex={hoveredLineIndex}
-              onAnnotationHover={handleAnnotationHover}
+              highlightedIndex={preview ? null : hoveredLineIndex}
+              onAnnotationHover={preview ? undefined : handleAnnotationHover}
               onAnnotationClick={handleAnnotationClick}
               onSaveAnnotations={handleSaveAnnotations}
               onDirtyChanged={setAnnotationDirty}
+              readOnly={!!preview || (saving && alignmentDraft)}
             />
           )}
         </div>

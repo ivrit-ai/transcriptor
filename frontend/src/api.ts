@@ -1,4 +1,5 @@
 import type { SessionDTO, LineStatusDTO, SubmitKind, AdminStatsDTO, AdminUserDTO, AdminCoverageDTO, AdminQueueDTO, ImportStatusDTO, ImportStartBody, AdminDatasetDTO, AdminPageLinesDTO, UpdatePageLinesBody, UpdatePageLinesResponse, PageStatusFilter, PageListFilters, AdminBatchDTO, AdminPageDTO, ReportProblemBody, AdminReportsDTO, TranscriptionListFilters, AdminTranscriptionListDTO } from './types'
+import type { AlignmentSuggestionDTO } from './types'
 
 const BASE = ''
 
@@ -200,6 +201,15 @@ export const api = {
 
   getPageLines: (pageId: string): Promise<AdminPageLinesDTO | null> =>
     request<AdminPageLinesDTO>(`/api/admin/page_lines?page_id=${encodeURIComponent(pageId)}`),
+
+  suggestAlignment: async (pageId: string): Promise<AlignmentSuggestionDTO> => {
+    const result = await request<AlignmentSuggestionDTO>(
+      `/api/admin/page_lines/suggest_alignment?page_id=${encodeURIComponent(pageId)}`,
+      { method: 'POST' },
+    )
+    if (!result) throw new Error('Missing alignment suggestion')
+    return result
+  },
 
   getCurators: (): Promise<Array<{ user_id: string; email: string }> | null> =>
     request<Array<{ user_id: string; email: string }>>('/api/admin/curators'),

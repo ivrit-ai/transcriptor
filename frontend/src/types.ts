@@ -196,6 +196,14 @@ export interface AdminPageLinesDTO {
   lines: AdminPageLineDTO[]
 }
 
+export interface AlignmentSuggestionDTO {
+  rotation: number
+  lines: Array<{
+    bbox: BBox
+    polygon: [number, number][]
+  }>
+}
+
 export interface UpdatePageLinesBody {
   rotation?: number
   lines?: Array<{

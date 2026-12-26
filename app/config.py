@@ -1,4 +1,4 @@
-from pydantic import field_validator
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     dev_mode: bool = False
     local_data_dir: str = "data_sample"
     images_serve_origin: str = ""
+    orli_align_api_url: str = ""
+    orli_api_key: SecretStr = SecretStr("")
     admin_emails: list[str] = []
     submitter_fingerprint_salt: str = ""
     # Number of distinct-user transcriptions required before a line stops
